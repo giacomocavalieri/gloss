@@ -1,32 +1,31 @@
-import gleam/erlang/process.{type Subject}
-import gleam/float
+import gleam/erlang/process
 import gleam/int
 import gleam/io
-import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/static_supervisor as supervisor
 import gleam/result
-import gleam/string
-import gloss/button.{Click, DoubleClick, LongPress, SuperLongPress}
+import gloss/battery
+import gloss/button.{Click, DoubleClick, LongPress}
 import gloss/esp
 import gloss/menu.{type Menu}
 import gloss/posix.{type Directory}
-import gloss/screen.{type Screen}
-import gloss/ui
-import string_width
+import particle
+import particle/effect.{type Effect}
+import particle/screen
+import particle/ui
 
 const pin_button = 0
 
 // TODO))
-// - [ ] refactor basic ui building blocks
 // - [ ] go to sleep after some inactive time
-// - [ ] double click (?)
 //
 pub fn start() -> Nil {
   io.println("Booting gloss")
   let assert Ok(file_system) = esp.mount("/dev/partition/by-name/fs", "/user")
 
   let screen =
-    screen.init(screen.Configuration(
+    screen.Builder(
+      name: process.new_name("screen"),
       miso_pin: -1,
       mosi_pin: 2,
       clock_pin: 3,
@@ -36,123 +35,33 @@ pub fn start() -> Nil {
       busy_pin: 7,
       power_pin: 45,
       clock_speed_hz: 6_000_000,
-    ))
-  let assert Ok(_) = screen.turn_on(screen)
-  let assert Ok(_) = screen.enable_fast_mode(screen)
+      device: screen.HeltecWirelessPaper,
+      height: 122,
+      width: 250,
+    )
 
-  let launcher = process.new_name("launcher")
-  process.spawn(fn() {
-    let assert Ok(_) = process.register(process.self(), launcher)
-    let self = process.named_subject(launcher)
-    let screen_state = ScreenState(0)
-    let model = init()
-    let assert Ok(_) = render(screen, Full, view(model))
-    application_loop(self, screen, screen_state, model, update, view)
-  })
+  let particle = process.new_name("particle")
 
-  // We start a process to listen for button presses, this will be sending
-  // messages to the launcher process.
-  process.spawn(fn() {
-    use click <- button.watch(pin_button)
-    process.send(process.named_subject(launcher), UserClickedButton(click))
-  })
+  let assert Ok(_) =
+    supervisor.new(supervisor.OneForOne)
+    |> supervisor.add(particle.supervised(particle, screen, init, update, view))
+    |> supervisor.add(
+      button.supervised(pin_button, fn(click) {
+        process.named_subject(particle)
+        |> process.send(UserClickedButton(click))
+      }),
+    )
+    |> supervisor.add(
+      battery.supervised(fn(measure) {
+        process.named_subject(particle)
+        |> process.send(BatteryPercentageMeasured(measure))
+      }),
+    )
+    |> supervisor.start
 
   process.sleep_forever()
-
-  //TODO
   let assert Ok(_) = esp.unmount(file_system)
   Nil
-}
-
-type ScreenState {
-  ScreenState(consecutive_fast_refreshes: Int)
-}
-
-type Message(message) {
-  GotMessage(message)
-  UserClickedButton(button.Event)
-}
-
-type Refresh {
-  Fast
-  Full
-  Skip
-}
-
-type Effect(message) {
-  Effect(run: fn(fn(message) -> Nil) -> Nil)
-}
-
-fn effect_none() -> Effect(a) {
-  Effect(fn(_dispatch) { Nil })
-}
-
-fn effect_from(fun: fn(fn(message) -> Nil) -> a) -> Effect(message) {
-  Effect(fn(dispatch) {
-    fun(dispatch)
-    Nil
-  })
-}
-
-fn application_loop(
-  self: Subject(Message(message)),
-  screen: Screen,
-  screen_state: ScreenState,
-  model: model,
-  update: fn(model, Message(message)) -> #(model, Refresh, Effect(message)),
-  view: fn(model) -> List(ui.Component),
-) -> Nil {
-  let event = process.receive_forever(self)
-  let #(new_model, refresh, effect) = update(model, event)
-  let #(screen_state, refresh) = update_screen_state(screen_state, refresh)
-  let assert Ok(_) = render(screen, refresh, view(new_model))
-  effect.run(fn(message) { process.send(self, GotMessage(message)) })
-  application_loop(self, screen, screen_state, new_model, update, view)
-}
-
-fn update_screen_state(
-  screen_state: ScreenState,
-  refresh: Refresh,
-) -> #(ScreenState, Refresh) {
-  let ScreenState(consecutive_fast_refreshes:) = screen_state
-  let refresh = case refresh, consecutive_fast_refreshes >= 5 {
-    Skip, _ -> Skip
-    _, True -> Full
-    _, False -> refresh
-  }
-  let state = case refresh {
-    Skip -> screen_state
-    Full -> ScreenState(consecutive_fast_refreshes: 0)
-    Fast -> {
-      let consecutive_fast_refreshes = consecutive_fast_refreshes + 1
-      ScreenState(consecutive_fast_refreshes:)
-    }
-  }
-  #(state, refresh)
-}
-
-fn render(
-  screen: screen.Screen,
-  refresh: Refresh,
-  ui: List(ui.Component),
-) -> Result(Nil, Nil) {
-  case refresh {
-    Skip -> Ok(Nil)
-    Fast -> {
-      use _ <- result.try(screen.turn_on(screen))
-      use _ <- result.try(screen.update(screen, ui))
-      use _ <- result.try(screen.turn_off(screen))
-      Ok(Nil)
-    }
-    Full -> {
-      use _ <- result.try(screen.turn_on(screen))
-      use _ <- result.try(screen.disable_fast_mode(screen))
-      use _ <- result.try(screen.update(screen, ui))
-      use _ <- result.try(screen.enable_fast_mode(screen))
-      use _ <- result.try(screen.turn_off(screen))
-      Ok(Nil)
-    }
-  }
 }
 
 @external(erlang, "atomvm", "random")
@@ -160,82 +69,79 @@ fn random() -> Int
 
 type LauncherItem {
   RollD20
-  Bookshelf
   GoToSleep
   Info
 }
 
 type Model {
-  Model(menu: Menu(LauncherItem), active_application: Option(Application))
+  Model(
+    battery_percentage: Int,
+    menu: Menu(LauncherItem),
+    active_application: Option(Application),
+  )
 }
 
 type Application {
   D20Roller(outcome: Option(Int))
   Sleeping
-  Reader(books: Menu(BookPreview))
   InfoApp(occupied_storage: Option(Result(Int, Nil)))
 }
 
-type BookPreview {
-  BookPreview(title: String, read: Int)
-}
-
-type ApplicationMessage {
+type Message {
+  UserClickedButton(button.Event)
   D20Rolled(outcome: Int)
   ComputedOccupiedStorage(bytes: Result(Int, Nil))
+  BatteryPercentageMeasured(percentage: Int)
 }
 
-fn init() -> Model {
-  Model(
-    menu: menu.from_list([RollD20, Bookshelf, Info, GoToSleep]),
-    active_application: None,
-  )
+fn init() -> #(Model, Effect(message)) {
+  let model =
+    Model(
+      battery_percentage: 100,
+      menu: menu.from_list([RollD20, Info, GoToSleep]),
+      active_application: None,
+    )
+  let effect = effect.none()
+  #(model, effect)
 }
 
 fn update(
   model: Model,
-  message: Message(ApplicationMessage),
-) -> #(Model, Refresh, Effect(ApplicationMessage)) {
+  message: Message,
+) -> #(Model, screen.Refresh, Effect(Message)) {
   case model.active_application, message {
-    // A super long press puts the device to sleep, no matter what.
-    _, UserClickedButton(SuperLongPress) -> {
-      let model = Model(..model, active_application: Some(Sleeping))
-      #(model, Full, go_to_sleep())
+    _, BatteryPercentageMeasured(battery_percentage) -> {
+      let model = Model(..model, battery_percentage:)
+      let refresh = case needs_to_refresh_after_battery_change(model) {
+        True -> screen.FastRefresh
+        False -> screen.SkipRefresh
+      }
+      #(model, refresh, effect.none())
     }
 
     // ---- MAIN LAUNCHER ------------------------------------------------------
     None, UserClickedButton(Click) -> {
       let menu = menu.next(model.menu)
       let model = Model(..model, menu:)
-      #(model, Fast, effect_none())
+      #(model, screen.FastRefresh, effect.none())
     }
     None, UserClickedButton(DoubleClick) -> {
-      #(model, Skip, effect_none())
+      #(model, screen.SkipRefresh, effect.none())
     }
     None, UserClickedButton(LongPress) ->
       case menu.selected_item(model.menu) {
-        Error(_) -> #(model, Fast, effect_none())
+        Error(_) -> #(model, screen.FastRefresh, effect.none())
         Ok(RollD20) -> {
           let model = Model(..model, active_application: Some(D20Roller(None)))
-          #(model, Skip, roll_d_20())
-        }
-        Ok(Bookshelf) -> {
-          let books =
-            menu.from_list([
-              BookPreview("Dracula", 12),
-              BookPreview("Frankenstein", 50),
-              BookPreview("Carmilla", 100),
-            ])
-          let model = Model(..model, active_application: Some(Reader(books:)))
-          #(model, Full, effect_none())
+          #(model, screen.SkipRefresh, roll_d_20())
         }
         Ok(Info) -> {
           let model = Model(..model, active_application: Some(InfoApp(None)))
-          #(model, Skip, get_occupied_storage_bytes())
+          #(model, screen.SkipRefresh, get_occupied_storage_bytes())
         }
         Ok(GoToSleep) -> {
           let model = Model(..model, active_application: Some(Sleeping))
-          #(model, Full, go_to_sleep())
+          #(model, screen.FullRefresh, go_to_sleep())
         }
       }
 
@@ -243,55 +149,41 @@ fn update(
     // Inside the D20 app, a single click rerolls the dice, while a long press
     // brings me back to the menu.
     Some(D20Roller(_)), UserClickedButton(LongPress) -> {
-      #(model, Skip, effect_none())
+      #(model, screen.SkipRefresh, effect.none())
     }
     Some(D20Roller(_)), UserClickedButton(DoubleClick) -> {
       let model = Model(..model, active_application: None)
-      #(model, Fast, effect_none())
+      #(model, screen.FastRefresh, effect.none())
     }
     Some(D20Roller(_)), UserClickedButton(Click) -> {
-      #(model, Skip, roll_d_20())
+      #(model, screen.SkipRefresh, roll_d_20())
     }
-    Some(D20Roller(old_outcome)), GotMessage(D20Rolled(outcome)) -> {
+    Some(D20Roller(old_outcome)), D20Rolled(outcome) -> {
       let active_application = Some(D20Roller(Some(outcome)))
       let model = Model(..model, active_application:)
       let refresh = case old_outcome == Some(outcome) {
-        True -> Full
-        False -> Fast
+        True -> screen.FullRefresh
+        False -> screen.FastRefresh
       }
-      #(model, refresh, effect_none())
+      #(model, refresh, effect.none())
     }
-    Some(_), GotMessage(D20Rolled(_)) -> #(model, Skip, effect_none())
-    None, GotMessage(D20Rolled(_)) -> #(model, Skip, effect_none())
-
-    // ---- READER APP ---------------------------------------------------------
-    Some(Reader(books:)), UserClickedButton(Click) -> {
-      let reader = Reader(books: menu.next(books))
-      let model = Model(..model, active_application: Some(reader))
-      #(model, Fast, effect_none())
-    }
-    Some(Reader(_)), UserClickedButton(LongPress) -> {
-      #(model, Skip, effect_none())
-    }
-    Some(Reader(_)), UserClickedButton(DoubleClick) -> {
-      let model = Model(..model, active_application: None)
-      #(model, Full, effect_none())
-    }
+    Some(_), D20Rolled(_) -> #(model, screen.SkipRefresh, effect.none())
+    None, D20Rolled(_) -> #(model, screen.SkipRefresh, effect.none())
 
     // ---- INFO APP -----------------------------------------------------------
     Some(InfoApp(_)), UserClickedButton(Click)
     | Some(InfoApp(_)), UserClickedButton(LongPress)
-    -> #(model, Skip, effect_none())
+    -> #(model, screen.SkipRefresh, effect.none())
     Some(InfoApp(_)), UserClickedButton(DoubleClick) -> {
       let model = Model(..model, active_application: None)
-      #(model, Fast, effect_none())
+      #(model, screen.FastRefresh, effect.none())
     }
-    Some(InfoApp(None)), GotMessage(ComputedOccupiedStorage(bytes:)) -> {
+    Some(InfoApp(None)), ComputedOccupiedStorage(bytes:) -> {
       let info_app = InfoApp(Some(bytes))
       let model = Model(..model, active_application: Some(info_app))
-      #(model, Fast, effect_none())
+      #(model, screen.FastRefresh, effect.none())
     }
-    _, GotMessage(ComputedOccupiedStorage(_)) -> #(model, Skip, effect_none())
+    _, ComputedOccupiedStorage(_) -> #(model, screen.SkipRefresh, effect.none())
 
     // ---- SLEEPING APP -------------------------------------------------------
     // When we are sleeping the device is actually always turned off, so we
@@ -299,24 +191,32 @@ fn update(
     Some(Sleeping), UserClickedButton(Click)
     | Some(Sleeping), UserClickedButton(LongPress)
     | Some(Sleeping), UserClickedButton(DoubleClick)
-    -> #(model, Skip, effect_none())
+    -> #(model, screen.SkipRefresh, effect.none())
   }
 }
 
-fn go_to_sleep() -> Effect(ApplicationMessage) {
-  use _dispatch <- effect_from
+fn needs_to_refresh_after_battery_change(model: Model) -> Bool {
+  case model.active_application {
+    None | Some(D20Roller(..)) -> True
+    Some(InfoApp(..)) -> False
+    Some(Sleeping) -> False
+  }
+}
+
+fn go_to_sleep() -> Effect(Message) {
+  use _dispatch <- effect.after_paint
   let assert Ok(_) = esp.deep_sleep_gpio_wakeup(0, 0)
   esp.deep_sleep()
 }
 
-fn roll_d_20() -> Effect(ApplicationMessage) {
-  use dispatch <- effect_from
+fn roll_d_20() -> Effect(Message) {
+  use dispatch <- effect.from
   let message = D20Rolled(int.absolute_value(random()) % 20 + 1)
   dispatch(message)
 }
 
-fn get_occupied_storage_bytes() -> Effect(ApplicationMessage) {
-  use dispatch <- effect_from
+fn get_occupied_storage_bytes() -> Effect(Message) {
+  use dispatch <- effect.from
   dispatch(ComputedOccupiedStorage(bytes: path_size("/user")))
 }
 
@@ -347,163 +247,280 @@ fn path_size_directory_loop(
   }
 }
 
-fn view(model: Model) -> List(ui.Component) {
-  let Model(menu:, active_application:) = model
-
+fn view(model: Model) -> ui.Element {
+  let Model(menu:, battery_percentage:, active_application:) = model
   case active_application {
-    None -> view_menu(menu)
-    Some(D20Roller(outcome:)) -> {
-      let outcome = int.to_string(outcome |> option.unwrap(1))
-      let content_width = string.byte_size(outcome) * 8
-      let content_height = 16
-      let padding = 16
+    None ->
+      view_menu(menu, battery_percentage, True)
+      |> ui.width(ui.Grow)
+      |> with_background(ui.White)
 
-      let center_x = 250 / 2
-      let center_y = 122 / 2
+    Some(Sleeping) ->
+      view_sleep()
+      |> with_background(ui.Black)
 
-      let text_x = center_x - content_width / 2
-      let text_y = center_y - content_height / 2
+    Some(D20Roller(outcome:)) ->
+      view_roller(menu, battery_percentage, outcome)
+      |> ui.width(ui.Grow)
+      |> ui.height(ui.Grow)
+      |> with_background(ui.White)
 
-      let box_x = text_x - padding
-      let box_y = text_y - padding
-      let width = padding * 2 + content_width
-      let height = padding * 2 + content_height
-
-      [
-        ui.text(text_x, text_y, outcome)
-          |> ui.colour(ui.white)
-          |> ui.background_colour(ui.black),
-        ui.rectangle(x: box_x, y: box_y, width:, height:, colour: ui.black),
-        ..view_menu(menu)
-      ]
-    }
-
-    Some(Reader(books:)) -> view_books_menu(books)
-    Some(InfoApp(occupied_storage:)) -> view_info(occupied_storage)
-
-    Some(Sleeping) -> [
-      white_on_black(ui.text(0, 00, "  .                       .    ")),
-      white_on_black(ui.text(0, 16, "             +                 ")),
-      white_on_black(ui.text(0, 32, "       (                       ")),
-      white_on_black(ui.text(0, 48, "                 *          .  ")),
-      white_on_black(ui.text(0, 64, "   *                    zz     ")),
-      white_on_black(ui.text(0, 80, "                .           zz ")),
-      white_on_black(ui.text(0, 96, "     .                    zz   ")),
-      black_background(),
-    ]
+    Some(InfoApp(occupied_storage:)) ->
+      view_info(occupied_storage)
+      |> with_background(ui.White)
   }
 }
 
-fn view_books_menu(books: Menu(BookPreview)) -> List(ui.Component) {
-  let max_width =
-    menu.fold(books, 0, fn(acc, _, book) {
-      int.max(acc, string_width.dimensions(book.title).columns)
-    })
+/// Encloses the view into a rectangle the size of the screen and the given
+/// background colour.
+fn with_background(element: ui.Element, colour: ui.Colour) -> ui.Element {
+  ui.stack([element])
+  |> ui.width(ui.FixedSize(250))
+  |> ui.height(ui.FixedSize(122))
+  |> ui.background(colour)
+}
 
-  let #(_, items) =
-    menu.fold(books, #(16, []), fn(acc, selected, book) {
-      let BookPreview(title:, read:) = book
-      let #(offset, items) = acc
-      let prefix = case selected {
-        True -> "> "
-        False -> "  "
+fn view_menu(
+  menu: Menu(LauncherItem),
+  battery_percentage: Int,
+  show_description: Bool,
+) -> ui.Element {
+  let menu_view =
+    ui.stack({
+      use is_selected, item <- menu.map(menu)
+      let pointer = case is_selected {
+        True -> ui.text(">")
+        False -> ui.text(" ")
       }
-
-      let max_chars = max_width
-      let bar_start = { { max_chars + 2 } * 8 } + 32
-      let bar_end = 250 - 16
-      let bar_width =
-        { int.to_float(bar_end - bar_start) *. { int.to_float(read) /. 100.0 } }
-        |> float.round
-      let bar = ui.rectangle(bar_start, offset + 3, bar_width, 10, ui.white)
-      let title =
-        string_width.align(
-          title,
-          to: max_chars,
-          align: string_width.Left,
-          with: " ",
-        )
-      let item = white_on_black(ui.text(16, offset, prefix <> title))
-      #(offset + 16, [bar, item, ..items])
+      ui.stack([pointer, ui.text(app_name_to_string(item))])
+      |> ui.direction(ui.Inline)
+      |> ui.gap(8)
     })
 
-  list.reverse([black_background(), ..items])
-}
+  let battery =
+    percentage_bar(1.0 -. int.to_float(battery_percentage) /. 100.0, ui.White)
+    |> ui.width(ui.FixedSize(16))
+    |> ui.height(ui.FixedSize(8))
 
-fn view_menu(menu: Menu(LauncherItem)) -> List(ui.Component) {
-  let #(_, items) =
-    menu.fold(menu, #(16, []), fn(acc, selected, item) {
-      let #(offset, items) = acc
-      let prefix = case selected {
-        True -> "> "
-        False -> "  "
-      }
-      let item = launcher_item_to_string(item)
-      let item = ui.text(16, offset, prefix <> item)
-      #(offset + 16, [item, ..items])
-    })
-
-  list.reverse([white_background(), ..items])
-}
-
-/// 4 MBs, the size of the device's file system's partition.
-const storage = 4_194_304
-
-fn view_info(occupied_storage: Option(Result(Int, Nil))) -> List(ui.Component) {
-  let title = ui.text(16, 16, "System info")
-
-  let bar_start = 80
-  let bar_end = 250 - 16
-  let total_width = bar_end - bar_start
-  let used_percent = case occupied_storage {
-    None | Some(Error(_)) -> 0.0
-    Some(Ok(bytes)) -> int.to_float(bytes) /. int.to_float(storage)
+  let description = case show_description {
+    True -> view_description(menu.selected_item(menu))
+    False -> ui.stack([]) |> ui.height(ui.Grow) |> ui.width(ui.Grow)
   }
-  let filled_width = float.round(used_percent *. int.to_float(total_width))
 
-  let pretty_percent =
-    float.round(used_percent *. 100.0)
-    |> int.to_string
-    |> string.append("%")
+  let right_column =
+    ui.stack([
+      ui.stack([
+        ui.stack([]) |> ui.width(ui.Grow),
+        battery,
+      ])
+        |> ui.direction(ui.Inline)
+        |> ui.width(ui.Grow),
+      ui.stack([]) |> ui.height(ui.Grow),
+      description,
+    ])
+    |> ui.height(ui.Grow)
 
-  [
-    title,
-    ui.text(16, 48, "Storag\ne "),
-    ui.text(bar_start, 48, pretty_percent) |> white_on_black,
-    ui.rectangle(bar_start, 48, filled_width, 16, ui.black),
-    ui.rectangle(bar_start, 48, total_width, 16, ui.white),
-    ui.rectangle(bar_start - 1, 48 - 1, total_width + 2, 16 + 2, ui.black),
-    white_background(),
-  ]
+  ui.stack([
+    menu_view,
+    ui.stack([]) |> ui.width(ui.Grow),
+    right_column,
+  ])
+  |> ui.direction(ui.Inline)
+  |> ui.height(ui.Grow)
+  |> ui.width(ui.Grow)
+  |> ui.padding(px: 16)
 }
 
-fn readable_bytes(bytes: Int) -> String {
-  case Nil {
-    _ if bytes < 1024 -> int.to_string(bytes) <> "B"
-    _ if bytes < 1024 * 1024 -> int.to_string(bytes / 1024) <> "KB"
-    _ -> int.to_string(bytes / 1024 / 1024) <> "MB"
-  }
-}
-
-fn white_background() {
-  ui.rectangle(x: 0, y: 0, width: 250, height: 122, colour: ui.white)
-}
-
-fn black_background() {
-  ui.rectangle(x: 0, y: 0, width: 250, height: 122, colour: ui.black)
-}
-
-fn white_on_black(component) {
-  component
-  |> ui.colour(ui.white)
-  |> ui.background_colour(ui.black)
-}
-
-fn launcher_item_to_string(item: LauncherItem) -> String {
+fn view_description(item: Result(LauncherItem, Nil)) -> ui.Element {
   case item {
-    RollD20 -> "roll a D20"
-    Bookshelf -> "bookshelf"
-    Info -> "info"
-    GoToSleep -> "go to sleep"
+    Error(_) -> ui.stack([])
+    Ok(item) -> {
+      let spacer = ui.stack([]) |> ui.width(ui.Grow)
+      let right_align = fn(text) {
+        ui.stack([spacer, ui.text(text) |> ui.colour(ui.White)])
+        |> ui.width(ui.Grow)
+        |> ui.direction(ui.Inline)
+      }
+
+      case item {
+        RollD20 ->
+          ui.stack([
+            right_align("roll a die"),
+            right_align("with 20 faces"),
+          ])
+          |> ui.padding(8)
+          |> ui.background(ui.Black)
+        GoToSleep ->
+          ui.stack([
+            right_align("put the device"),
+            right_align("to sleep"),
+          ])
+          |> ui.padding(8)
+          |> ui.background(ui.Black)
+        Info -> ui.stack([])
+      }
+    }
   }
+}
+
+fn app_name_to_string(item: LauncherItem) -> String {
+  case item {
+    RollD20 -> "D20"
+    Info -> "info"
+    GoToSleep -> "sleep"
+  }
+}
+
+fn view_sleep() -> ui.Element {
+  ui.stack([
+    ui.text("  .                       .    ") |> ui.colour(ui.White),
+    ui.text("             +                 ") |> ui.colour(ui.White),
+    ui.text("       (                       ") |> ui.colour(ui.White),
+    ui.text("                 *          .  ") |> ui.colour(ui.White),
+    ui.text("   *                    zz     ") |> ui.colour(ui.White),
+    ui.text("                .           zz ") |> ui.colour(ui.White),
+    ui.text("     .                    zz   ") |> ui.colour(ui.White),
+  ])
+}
+
+fn view_roller(
+  menu: Menu(LauncherItem),
+  battery_percentage: Int,
+  outcome: Option(Int),
+) -> ui.Element {
+  let menu = view_menu(menu, battery_percentage, False)
+  let text = case outcome {
+    None -> "rolling..."
+    Some(outcome) -> int.to_string(outcome)
+  }
+
+  ui.stack([
+    ui.stack([ui.text(text) |> ui.colour(ui.White)])
+      |> ui.padding(16)
+      |> ui.background(ui.Black)
+      |> centered,
+    menu,
+  ])
+  |> ui.direction(ui.Depth)
+}
+
+fn view_info(occupied_storage: Option(Result(Int, Nil))) -> ui.Element {
+  let info_line = fn(title, content) {
+    ui.stack([ui.text(title), content])
+    |> ui.gap(px: 16)
+    |> ui.direction(ui.Inline)
+    |> ui.width(ui.Grow)
+  }
+
+  ui.stack([
+    ui.text("System info"),
+    ui.stack([
+      info_line("Version", ui.text("0.1.0")),
+      info_line("Storage", case occupied_storage {
+        None -> ui.text("loading...")
+        Some(Error(_)) -> ui.text("error!")
+        Some(Ok(space)) -> view_usage_bar(space)
+      }),
+    ])
+      |> ui.width(ui.Grow),
+  ])
+  |> ui.width(ui.Grow)
+  |> ui.gap(px: 8)
+  |> ui.padding(px: 16)
+}
+
+fn view_usage_bar(space: Int) -> ui.Element {
+  let percentage_usage = int.to_float(space) /. int.to_float(4 * 1024 * 1024)
+  let percentage_bar =
+    percentage_bar(percentage_usage, ui.Black)
+    |> ui.width(ui.Grow)
+    |> ui.height(ui.FixedSize(16))
+
+  let text_description =
+    ui.stack([
+      ui.stack([]) |> ui.width(ui.Grow),
+      ui.text(pretty_bytes(space) <> "/4MB used"),
+    ])
+    |> ui.direction(ui.Inline)
+    |> ui.width(ui.Grow)
+
+  ui.stack([percentage_bar, text_description])
+  |> ui.width(ui.Grow)
+}
+
+fn pretty_bytes(space: Int) -> String {
+  case space {
+    _ if space < 1024 -> int.to_string(space) <> "B"
+    _ if space < 1024 * 1024 -> int.to_string(space / 1024) <> "KB"
+    // TODO)) should have a decimal place
+    _ -> int.to_string(space / 1024 / 1024) <> "MB"
+  }
+}
+
+// TODO)) workaround lack of alignment primitives, would be nicer if particle
+// actually had that
+fn centered(element) {
+  let vertical_spacer = ui.stack([]) |> ui.height(ui.Grow)
+  let horizontal_spacer = ui.stack([]) |> ui.width(ui.Grow)
+
+  ui.stack([
+    vertical_spacer,
+    ui.stack([horizontal_spacer, element, horizontal_spacer])
+      |> ui.width(ui.Grow)
+      |> ui.direction(ui.Inline),
+    vertical_spacer,
+  ])
+  |> ui.width(ui.Grow)
+  |> ui.height(ui.Grow)
+}
+
+fn percentage_bar(percentage_usage: Float, bar_color: ui.Colour) -> ui.Element {
+  let #(bar_color, bg_color) = case bar_color {
+    ui.White | ui.Transparent -> #(ui.White, ui.Black)
+    ui.Black -> #(ui.Black, ui.White)
+  }
+
+  let percentage_bar =
+    ui.stack([
+      ui.stack([])
+        |> ui.width(ui.Limit(ui.PercentLimit(percentage_usage)))
+        |> ui.height(ui.Grow)
+        |> ui.background(bar_color),
+      ui.stack([])
+        |> ui.width(ui.Grow)
+        |> ui.height(ui.Grow)
+        |> ui.background(bg_color),
+    ])
+    |> ui.direction(ui.Depth)
+    |> ui.height(ui.Grow)
+    |> ui.width(ui.Grow)
+
+  let percentage_bar_with_horizontal_border =
+    ui.stack([
+      ui.stack([])
+        |> ui.width(ui.FixedSize(1))
+        |> ui.height(ui.Grow)
+        |> ui.background(ui.Black),
+      percentage_bar,
+      ui.stack([])
+        |> ui.width(ui.FixedSize(1))
+        |> ui.height(ui.Grow)
+        |> ui.background(ui.Black),
+    ])
+    |> ui.direction(ui.Inline)
+    |> ui.width(ui.Grow)
+    |> ui.height(ui.Grow)
+
+  ui.stack([
+    ui.stack([])
+      |> ui.height(ui.FixedSize(1))
+      |> ui.width(ui.Grow)
+      |> ui.background(ui.Black),
+    percentage_bar_with_horizontal_border,
+    ui.stack([])
+      |> ui.height(ui.FixedSize(1))
+      |> ui.width(ui.Grow)
+      |> ui.background(ui.Black),
+  ])
+  |> ui.direction(ui.Block)
 }

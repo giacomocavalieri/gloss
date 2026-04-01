@@ -42,3 +42,6 @@ pub fn interrupt_selector() -> Selector(Interrupt) {
 
 @external(erlang, "gloss_pin_ffi", "decode_gpio_interrupt_message")
 fn decode_gpio_interrupt_message(dynamic: Dynamic) -> Interrupt
+
+@external(erlang, "gloss_pin_ffi", "read_analog")
+pub fn read_analog(pin: Int) -> Result(Int, Nil)

@@ -61,3 +61,8 @@ pub fn fold(menu: Menu(a), acc: acc, fun: fn(acc, Bool, a) -> acc) -> acc {
       })
   }
 }
+
+pub fn map(menu: Menu(a), fun: fn(Bool, a) -> b) -> List(b) {
+  fold(menu, [], fn(acc, selected, item) { [fun(selected, item), ..acc] })
+  |> list.reverse
+}
